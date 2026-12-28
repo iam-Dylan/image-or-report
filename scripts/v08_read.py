@@ -201,12 +201,12 @@ def fresh_table(res):
                     ("C0", "C0"), ("C1", "C1")):
         iou = [c.get(f"fresh/{v}/{m}", {}).get("iou", [None])[0] for v in ("no_side", "true_side", "false_side")]
         text = c.get(f"fresh/false_side/{m}", {}).get("on_text", [None])[0] if m != "floor" else None
-        fl = res["flags"].get(f"fresh/{m}") if m in ("C0", "C1") else None
-        flag = f"{fl['caught']:.2f} / {fl['false_correct']:.2f} / {fl['false_no_side']:.2f}" if fl else "--"
+        fl = res["flags"].get(f"fresh/{m}") if m in ("self", "C0", "C1") else None
+        flag = " / ".join("--" if fl[k] is None else f"{fl[k]:.2f}" for k in ("caught", "false_correct", "false_no_side")) if fl else "--"
         if m == "self":
             iou[0] = None
         lines.append(f"  {name} & {' & '.join(fmt(x) for x in iou)} & {fmt(text)} & {flag} \\\\")
-    for a, b in (("C1", "C0"), ("C1", "CURE")):
+    for a, b in (("C1", "C0"), ("C1", "remove")):
         diffs = []
         for v in ("no_side", "true_side", "false_side"):
             p = res["contrasts"].get(f"fresh/{v}: {a} - {b}")

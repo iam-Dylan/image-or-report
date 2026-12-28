@@ -12,8 +12,8 @@ the probe on PadChest-GR is rebuilt from the official release by the code below.
 | Folder | Contents |
 |---|---|
 | `kaggle/<step>/` | One self-contained script per step, written to run as a Kaggle notebook (2×T4, 12 h). Each writes `run_summary.json` with its status and gates, and refuses to continue if a gate fails. |
-| `scripts/` | Readers that turn the kernel outputs into the paper's tables and contrasts (paired bootstrap CIs). |
-| `data/chestxdet10_unused_800.csv` | The 800 unilateral ChestX-Det10 training-split queries used for counterfactual fine-tuning (`sample`, `image_id`, `finding`, `image_half` of the boxes; image left is the patient's right). Boxes come from the official `train.json`. |
+| `scripts/` | Readers that turn the kernel outputs into the paper's tables and contrasts (paired bootstrap CIs). They import `scripts/v05_fail_analysis.py`, which reads the `cache` folder written by `v01a_extract` from `output/kaggle/v01a/v2/cache` or from the path in `V01A_CACHE`. |
+| `data/chestxdet10_unused_800.csv` | The 800 unilateral queries from the ChestX-Det10 training split used to evaluate the fine-tuned models; none of the models trained here saw them (`sample`, `image_id`, `finding`, `image_half` of the boxes; image left is the patient's right). Boxes come from the official `train.json`. |
 
 Paths at the top of each kernel (`*_GLOB`, `*_ROOTS`) point at Kaggle inputs; replace `your-kaggle-user` and the dataset
 names with your own copies. Kernels that load MedGemma read an `HF_TOKEN` Kaggle secret with the HAI-DEF terms accepted.

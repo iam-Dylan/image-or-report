@@ -1,11 +1,5 @@
 """V08e — generate with CURE, C0 and C1 on V08's evaluation sets, one process per T4 at the same time.
 
-Scope B (author, 2026-10-28; v1, `output/kaggle/v08e/v1/`, ran past its time on Kaggle): N_FRESH 300; PadChest-GR original only
-for the 353 side sentences; on PadChest-GR only C1, plus CURE on no_side (models_for). Every (job, model) pair is dealt round-robin
-over NPARTS accounts x 2 GPUs; this file is part PART (0 and 1: two Kaggle accounts; the only line that differs). Each GPU holds both
-adapters. Workers log to worker_<gpu>.log, not to the kernel log; the parent kills them MAX_MINUTES + 20 min after it started.
-The description below is v1's; scope B overrides it where they differ.
-
 Design: the design note §6 and §11 (plan approved by the author 2026-10-26). Generation is V05a's
 make_generate (verbatim): prompt `Ground the phrase: {phrase}`, CLAHE 448, greedy, 200 tokens. Every model is NF4 with fp32 compute
 (V08p2's load_nf4 on V08p v4's merged CURE); C0 and C1 add V08t's LoRA at step STEPS; CURE is the same model with the adapter disabled.
@@ -52,11 +46,9 @@ PREV_GLOB = "/kaggle/input/**/v08e/predictions_*.jsonl"   # a previous version a
 PINS = ["transformers==4.55.4", "peft==0.17.1", "accelerate", "bitsandbytes"]
 IMAGE_SIZE, CLAHE_CLIP, CLAHE_TILE = 448, 3.0, (8, 8)
 MAX_NEW_TOKENS = 200
-N_FRESH, SEED, FRESH_BASE = 300, 0, 100000        # fresh rows; their `sample` starts at FRESH_BASE
-ARMS = ("C0", "C1")
-PART, NPARTS = 0, 2                               # this account's share of the (job, model) pairs
-GPUS = (0, 1)
-MAX_MINUTES = 330                                 # per worker; ~2.3 h expected, well under the GPU quota
+N_FRESH, SEED, FRESH_BASE = 800, 0, 100000        # fresh rows; their `sample` starts at FRESH_BASE
+QUEUES = {0: "C0", 1: "C1"}                       # GPU -> arm; each GPU then takes half of CURE's jobs
+MAX_MINUTES = 670                                 # per worker (started up to ~15 min after the kernel); Kaggle stops at 12 h
 MIN_PARSE_RATE = 0.90                             # V05a's threshold
 MAX_TRUNCATED = 0.01
 gates = {}
@@ -333,27 +325,25 @@ def pick_fresh(rows, n=N_FRESH, seed=SEED):
 
 
 def jobs(pg, fresh):
-    """[(set, variant, row, phrase)]: fresh rows first (the main test), then the 353 PadChest-GR side sentences in three variants."""
-    out = [("fresh", "no_side", r, p) for r, p in select_jobs(fresh)]
-    out += [("fresh", v, r, p) for r, v, p in side_jobs(fresh)]
+    """[(set, variant, row, phrase)]: see the module docstring. `pg` holds PadChest-GR test rows only."""
+    out = [("PadChest-GR", "original", r, p) for r, p in select_jobs(pg)]
     for r, _, p in side_jobs(pg):
-        out += [("PadChest-GR", "original", r, phrase_of(r)), ("PadChest-GR", "swapped", r, p),
-                ("PadChest-GR", "no_side", r, drop_sides(phrase_of(r)))]
+        out += [("PadChest-GR", "swapped", r, p), ("PadChest-GR", "no_side", r, drop_sides(phrase_of(r)))]
+    out += [("fresh", "no_side", r, p) for r, p in select_jobs(fresh)]
+    out += [("fresh", v, r, p) for r, v, p in side_jobs(fresh)]
     return out
 
 
-def models_for(job_set, variant):
-    """Every model on the fresh rows; on PadChest-GR C1, and CURE only where V05a v5 / V05d v2 (fp32) have no output (no_side)."""
-    if job_set == "fresh":
-        return ["C0", "C1", "CURE"]
-    return ["C1", "CURE"] if variant == "no_side" else ["C1"]
+def needs_cure(job_set, variant):
+    """CURE (fp32) already has V05a v5 / V05d v2 outputs for PadChest-GR original and swapped."""
+    return not (job_set == "PadChest-GR" and variant in ("original", "swapped"))
 
 
-def queues(all_jobs, part=PART):
-    """GPU -> [job dict]: this part's (job, model) pairs, dealt round-robin over NPARTS x len(GPUS) GPUs."""
-    pairs = [dict(j, model=m) for j in all_jobs for m in models_for(j["set"], j["variant"])]
-    n = NPARTS * len(GPUS)
-    return {g: pairs[part * len(GPUS) + g::n] for g in GPUS}
+def queues(all_jobs):
+    """GPU -> [job dict]: its arm on every job, then every other CURE job."""
+    cure = [j for j in all_jobs if needs_cure(j["set"], j["variant"])]
+    return {g: [dict(j, model=arm) for j in all_jobs] + [dict(j, model="CURE") for j in cure[g::len(QUEUES)]]
+            for g, arm in QUEUES.items()}
 
 
 def job_key(job):
@@ -399,14 +389,12 @@ def worker(gpu):
         processor.tokenizer.padding_side = "left"
         model, res["untied"] = load_nf4(merged_dir, 0)
         (OUT / f"loaded_{gpu}").write_text("1")
-        adapters = {a: Path(sorted(glob.glob(ADAPTER_GLOB.format(arm=a, steps=STEPS), recursive=True))[0]).parent for a in ARMS}
-        peft = PeftModel.from_pretrained(model, str(adapters[ARMS[0]]), adapter_name=ARMS[0])
-        for a in ARMS[1:]:
-            peft.load_adapter(str(adapters[a]), adapter_name=a)
-        peft.eval()
-        res["adapters"] = {a: str(p) for a, p in adapters.items()}
+        arm = QUEUES[gpu]
+        adapter = Path(sorted(glob.glob(ADAPTER_GLOB.format(arm=arm, steps=STEPS), recursive=True))[0]).parent
+        peft = PeftModel.from_pretrained(model, str(adapter)).eval()
+        res["adapter"] = str(adapter)
         generate = make_generate(peft, processor)
-        with (OUT / f"predictions_p{PART}_{gpu}.jsonl").open("w", encoding="utf-8") as stream:
+        with (OUT / f"predictions_{gpu}.jsonl").open("w", encoding="utf-8") as stream:
             for n, job in enumerate(queue, 1):
                 if job_key(job) in done:
                     stream.write(json.dumps(done[job_key(job)]) + "\n")
@@ -420,7 +408,6 @@ def worker(gpu):
                         with peft.disable_adapter():
                             prompt, text, n_new = generate(job["path"], job["phrase"])
                     else:
-                        peft.set_adapter(job["model"])
                         prompt, text, n_new = generate(job["path"], job["phrase"])
                 except Exception as e:  # noqa: BLE001 -- one failed row must not lose the run; it is counted
                     res["n_error"] += 1
@@ -432,7 +419,7 @@ def worker(gpu):
                        "key": job["key"], "phrase": job["phrase"], "prompt": prompt, "raw_prediction": text, "n_new_tokens": n_new,
                        "truncated": n_new >= MAX_NEW_TOKENS, "error": n_new < 0}
                 stream.write(json.dumps(rec) + "\n")
-                if n % 25 == 0:
+                if n % 50 == 0:
                     stream.flush()
                     print(f"[v08e {gpu}] {n}/{len(queue)} {(time.time() - started) / 60:.1f} min", flush=True)
         res["status"] = "COMPLETE" if not res["n_skipped"] else "PARTIAL"
@@ -452,7 +439,7 @@ def run():
         caches = sorted(glob.glob(CACHE_GLOB, recursive=True))
         trains = sorted(glob.glob(CHESTX_TRAIN_GLOB, recursive=True))
         merged = sorted(glob.glob(MERGED_GLOB, recursive=True))
-        adapters = {a: sorted(glob.glob(ADAPTER_GLOB.format(arm=a, steps=STEPS), recursive=True)) for a in ARMS}
+        adapters = {a: sorted(glob.glob(ADAPTER_GLOB.format(arm=a, steps=STEPS), recursive=True)) for a in QUEUES.values()}
         set_gate("G_INPUTS", bool(caches and trains and merged) and all(adapters.values()),
                  f"V01a {caches[:1]}, train.json {trains[:1]}, merged {merged[:1]}, adapters {adapters}")
         pg = test_rows(Path(caches[0]).parent)
@@ -478,7 +465,7 @@ def run():
                      "key": query_key(r["dataset"], r["image_id"], r["query"])} for s, v, r, p in jobs(pg, fresh)]
         counts = pd.Series([f"{j['set']}/{j['variant']}" for j in all_jobs]).value_counts().to_dict()
         summary["jobs"] = counts
-        set_gate("G_JOBS", counts.get("PadChest-GR/original") == counts.get("PadChest-GR/swapped") == 353
+        set_gate("G_JOBS", counts.get("PadChest-GR/original") == 1238 and counts.get("PadChest-GR/swapped") == 353
                  and counts.get("PadChest-GR/no_side") == 353 and len(fresh) >= N_FRESH
                  and counts.get("fresh/no_side") == counts.get("fresh/true_side") == counts.get("fresh/false_side") == len(fresh), counts)
         qs = queues(all_jobs)
@@ -487,28 +474,20 @@ def run():
         summary["queue_sizes"] = {g: len(q) for g, q in qs.items()}
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *PINS])
         import torch
-        set_gate("G_GPU", torch.cuda.device_count() >= len(GPUS), f"{torch.cuda.device_count()} GPUs")
+        set_gate("G_GPU", torch.cuda.device_count() >= len(QUEUES), f"{torch.cuda.device_count()} GPUs")
         procs = []
-        for g in GPUS:
+        for g in QUEUES:
             env = {**os.environ, "V08E_WORKER": str(g), "CUDA_VISIBLE_DEVICES": str(g)}
-            log = (OUT / f"worker_{g}.log").open("w")          # v1's kernel log stalled for hours; workers never write to it
-            procs.append(subprocess.Popen([sys.executable, str(Path(__file__).resolve())], env=env, stdout=log, stderr=subprocess.STDOUT))
+            procs.append(subprocess.Popen([sys.executable, str(Path(__file__).resolve())], env=env))
             while not (OUT / f"loaded_{g}").exists() and procs[-1].poll() is None:   # one model load at a time (CPU memory)
                 time.sleep(10)
-        deadline = started + (MAX_MINUTES + 20) * 60
-        while any(p.poll() is None for p in procs) and time.time() < deadline:
-            time.sleep(600)
-            for g in GPUS:
-                tail = [x for x in (OUT / f"worker_{g}.log").read_text(errors="replace").splitlines() if x.startswith("[v08e")][-1:]
-                print(f"{(time.time() - started) / 60:.0f} min {tail}", flush=True)
         for p in procs:
-            if p.poll() is None:
-                p.kill()
+            p.wait()
         workers = {g: (json.loads((OUT / f"worker_{g}.json").read_text()) if (OUT / f"worker_{g}.json").exists()
-                       else {"status": "ERROR", "error": "no worker summary"}) for g in GPUS}
+                       else {"status": "ERROR", "error": "no worker summary"}) for g in QUEUES}
         summary["workers"] = workers
-        records = [json.loads(x) for f in sorted(OUT.glob("predictions_*.jsonl"))
-                   for x in f.read_text(encoding="utf-8").splitlines()]
+        records = [json.loads(x) for g in QUEUES if (OUT / f"predictions_{g}.jsonl").exists()
+                   for x in (OUT / f"predictions_{g}.jsonl").read_text(encoding="utf-8").splitlines()]
         boxes_of = {("PadChest-GR", int(r["sample"])): json.loads(r["boxes_norm"]) for _, r in pg.iterrows()}
         boxes_of.update({("fresh", int(r["sample"])): json.loads(r["boxes_norm"]) for _, r in fresh.iterrows()})
         summary["iou"] = iou_table(records, boxes_of)
