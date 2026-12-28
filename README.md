@@ -35,10 +35,10 @@ names with your own copies. Kernels that load MedGemma read an `HF_TOKEN` Kaggle
 ## Settings
 
 **Frozen-attention decoder.** MedGemma-4B (`google/medgemma-4b-it`), `transformers==4.53.2`, eager attention, fp32. Attention
-of all 34 × 8 heads from the sentence tokens to the 256 image tokens, averaged over the sentence and renormalised over the
-image (Eq. 1). Decoder: 1×1 projections to 64 channels, bounded FiLM from the mean input embedding of the sentence (dropout
-0.2), two 3×3 convolutions, 64×64 output; 947,842 parameters. AdamW, learning rate 1e-3 with one-cycle schedule, weight decay
-1e-4, batch 64, 15 epochs, seeds 0, 1, 2 with maps averaged; 10% of training images held out for a fit readout only, no model
+of all 34 × 8 heads from the sentence tokens to the 256 image tokens, averaged over the sentence (in template queries, over the
+finding phrase) and renormalised over the image (Eq. 1). Decoder: 1×1 projections to 64 channels, bounded FiLM from the mean
+input embedding of the same tokens (dropout 0.2), two 3×3 convolutions, 64×64 output; 947,842 parameters.
+AdamW, learning rate 1e-3 with one-cycle schedule, weight decay 1e-4, batch 64, 15 epochs, seeds 0, 1, 2 with maps averaged; 10% of training images held out for a fit readout only, no model
 selection. Loss: binary cross-entropy on the map (present findings) and on presence. Map to boxes: cells ≥ 0.5, one box per
 connected region. The control is the same network with the attention set to zero.
 
